@@ -1,0 +1,13 @@
+{
+  "id": "com.gbemu.webos",
+  "version": "1.0.0",
+  "vendor": "GB-EMU",
+  "type": "web",
+  "main": "index.html",
+  "title": "GB-EMU",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#000000",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true
+}

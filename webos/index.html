@@ -1,0 +1,1510 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>GameBoy Emulator - WebAssembly</title>
+    <style>
+        body {
+            /* Same color as the case so any letterboxing left by the
+               scale-to-fit is invisible - the case appears full screen. */
+            background-color: #c0c0c0;
+            color: white;
+            font-family: 'Courier New', Courier, monospace;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+        }
+        .gb-case {
+            /* Scaled at runtime (see fitCaseToScreen) so the emulator
+               always fills the full screen height on any TV/display. */
+            transform-origin: center center;
+            background-color: #c0c0c0;
+            padding: 12px 24px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        /* Screen flanked by two side panels (cartridge info left, control
+           hints right) instead of stacking them above/below - keeps the
+           case short so fitCaseToScreen can scale the LCD near full height. */
+        .main-row {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 16px;
+        }
+        .side-panel {
+            width: 190px;
+            flex: 0 0 auto;
+        }
+        .screen-border {
+            background-color: #505050;
+            padding: 28px 56px;
+            border-radius: 14px 14px 42px 14px;
+            box-shadow: inset 2px 2px 5px rgba(0,0,0,0.5);
+            position: relative;
+        }
+        /* Desktop-only ROM file picker; revealed by JS when not on Tizen
+           (the TV UI has no pointer, it loads ROMs from USB/Wi-Fi instead) */
+        input[type="file"] { display: none; }
+        .file-upload-btn {
+            display: none;
+            background: #8b8b8b;
+            color: #222;
+            padding: 10px 20px;
+            border-radius: 5px;
+            cursor: pointer;
+            border: 2px solid #666;
+            font-weight: bold;
+            font-size: 14px;
+            transition: all 0.2s;
+            box-shadow: 0 4px 0 #555;
+            margin-bottom: 6px;
+        }
+        .file-upload-btn.desktop-visible { display: inline-block; }
+        .file-upload-btn:hover {
+            background: #999;
+            transform: translateY(1px);
+            box-shadow: 0 3px 0 #555;
+        }
+        .file-upload-btn:active {
+            transform: translateY(4px);
+            box-shadow: 0 0 0 #555;
+        }
+        .rom-select-overlay {
+            display: none;
+            position: absolute;
+            top: 28px;
+            left: 56px;
+            width: 640px;
+            height: 576px;
+            background: rgba(10, 10, 10, 0.92);
+            color: #9bbc0f;
+            font-family: 'Courier New', Courier, monospace;
+            box-sizing: border-box;
+            padding: 24px;
+            overflow-y: auto;
+            z-index: 10;
+        }
+        .rom-select-overlay.visible { display: block; }
+        .rom-select-title {
+            font-size: 18px;
+            margin-bottom: 16px;
+            border-bottom: 2px solid #9bbc0f;
+            padding-bottom: 8px;
+        }
+        .rom-select-item {
+            padding: 10px 12px;
+            font-size: 15px;
+            border: 2px solid transparent;
+        }
+        .rom-select-item.selected {
+            background: #9bbc0f;
+            color: #0f380f;
+            border-color: #fff;
+        }
+        .rom-select-hint {
+            margin-top: 20px;
+            font-size: 12px;
+            color: #6a8f0a;
+        }
+        canvas {
+            background-color: #9bbc0f;
+            width: 640px;
+            height: 576px;
+            image-rendering: pixelated;
+            /* Capa propia: cada trama nueva ya no repinta las sombras de alrededor */
+            will-change: transform;
+            border: 3px solid #333;
+            box-shadow: 2px 2px 5px rgba(0,0,0,0.3);
+        }
+        
+        .cartridge-slot {
+            width: 100%;
+            text-align: center;
+        }
+
+        .controls {
+            text-align: left;
+            font-size: 12px;
+            color: #333;
+        }
+        .controls .hint-line {
+            margin: 4px 0;
+            white-space: nowrap;
+        }
+        .controls .hint-note {
+            margin-top: 12px;
+            font-size: 10px;
+            color: #555;
+            white-space: normal;
+        }
+        
+        /* Debug Panel Styles */
+        .debug-panel {
+            display: none;
+            margin-top: 20px;
+            background: #1a1a2e;
+            border: 2px solid #4a4a6a;
+            border-radius: 8px;
+            padding: 15px;
+            min-width: 350px;
+        }
+        .debug-title {
+            color: #00ff00;
+            font-size: 14px;
+            margin-bottom: 10px;
+            border-bottom: 1px solid #4a4a6a;
+            padding-bottom: 5px;
+        }
+        .button-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-bottom: 15px;
+        }
+        .btn-indicator {
+            padding: 8px 4px;
+            text-align: center;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: bold;
+            background: #333;
+            color: #666;
+            border: 1px solid #444;
+            transition: all 0.1s;
+        }
+        .btn-indicator.active {
+            background: #00ff00;
+            color: #000;
+            border-color: #00ff00;
+            box-shadow: 0 0 10px #00ff00;
+        }
+        .debug-log {
+            font-size: 11px;
+            color: #aaa;
+            max-height: 60px;
+            overflow-y: auto;
+            background: #0a0a15;
+            padding: 8px;
+            border-radius: 4px;
+        }
+
+        /* ── CONTROLES TÁCTILES ───────────────────────────────
+           Ocultos en desktop, visibles en mobile/touch           */
+        .touch-controls {
+            display: none;
+            width: 100%;
+            max-width: 360px;
+            margin-top: 16px;
+            flex-direction: row;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 0 4px;
+        }
+        @media (max-width: 600px), (pointer: coarse) {
+            .touch-controls { display: flex; }
+            .controls { display: none; }  /* ocultar hint de teclado */
+        }
+
+        /* D-PAD */
+        .touch-dpad {
+            position: relative;
+            width: 108px;
+            height: 108px;
+            flex-shrink: 0;
+        }
+        .dpad-h, .dpad-v {
+            position: absolute;
+            background: #444;
+            border-radius: 4px;
+            box-shadow: 0 3px 0 #222, inset 0 1px 0 rgba(255,255,255,0.1);
+            transition: filter 0.07s;
+        }
+        .dpad-h { width: 100%; height: 34%; top: 33%; }
+        .dpad-v { width: 34%; height: 100%; left: 33%; }
+        .dpad-h.lit, .dpad-v.lit { filter: brightness(1.6); }
+        .dpad-center {
+            position: absolute;
+            width: 34%; height: 34%;
+            top: 33%; left: 33%;
+            background: #333;
+            border-radius: 3px;
+            z-index: 2;
+            pointer-events: none;
+        }
+        .dpad-btn {
+            position: absolute;
+            z-index: 3;
+            -webkit-tap-highlight-color: transparent;
+            cursor: pointer;
+        }
+        .dpad-up    { width: 34%; height: 35%; top: 0;    left: 33%; }
+        .dpad-down  { width: 34%; height: 35%; bottom: 0; left: 33%; }
+        .dpad-left  { width: 35%; height: 34%; top: 33%;  left: 0;   }
+        .dpad-right { width: 35%; height: 34%; top: 33%;  right: 0;  }
+        .dpad-arrow {
+            position: absolute;
+            pointer-events: none;
+            color: rgba(255,255,255,0.25);
+            font-size: 10px;
+            line-height: 1;
+            z-index: 4;
+        }
+        .arr-up    { top: 4px;    left: 50%; transform: translateX(-50%); }
+        .arr-down  { bottom: 4px; left: 50%; transform: translateX(-50%); }
+        .arr-left  { left: 4px;   top: 50%;  transform: translateY(-50%); }
+        .arr-right { right: 4px;  top: 50%;  transform: translateY(-50%); }
+
+        /* SELECT / START */
+        .touch-sys {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+        }
+        .sys-row { display: flex; gap: 12px; }
+        .touch-sys-btn {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 4px;
+            -webkit-tap-highlight-color: transparent;
+            cursor: pointer;
+        }
+        .sys-cap {
+            width: 38px;
+            height: 13px;
+            background: #555;
+            border-radius: 7px;
+            box-shadow: 0 3px 0 #333, inset 0 1px 0 rgba(255,255,255,0.1);
+            transition: transform 0.07s, box-shadow 0.07s;
+        }
+        .touch-sys-btn.pressed .sys-cap {
+            transform: translateY(2px);
+            box-shadow: 0 1px 0 #333;
+        }
+        .sys-label {
+            font-size: 9px;
+            color: #777;
+            letter-spacing: 0.5px;
+        }
+
+        /* A / B */
+        .touch-ab {
+            position: relative;
+            width: 96px;
+            height: 80px;
+            flex-shrink: 0;
+        }
+        .touch-action-btn {
+            position: absolute;
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            border: none;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+            font-family: 'Courier New', monospace;
+            font-size: 14px;
+            font-weight: bold;
+            color: white;
+            box-shadow: 0 5px 0 rgba(0,0,0,0.4), inset 0 2px 0 rgba(255,255,255,0.2);
+            transition: transform 0.07s, box-shadow 0.07s;
+        }
+        .touch-action-btn.pressed {
+            transform: translateY(3px);
+            box-shadow: 0 2px 0 rgba(0,0,0,0.4);
+        }
+        .touch-btn-a {
+            background: radial-gradient(circle at 35% 35%, #e04060, #a02040);
+            top: 0; right: 0;
+        }
+        .touch-btn-b {
+            background: radial-gradient(circle at 35% 35%, #a03060, #702040);
+            bottom: 0; left: 0;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="gb-case">
+        <div class="main-row">
+        <div class="side-panel">
+            <div class="cartridge-slot">
+                <label for="rom-upload" class="file-upload-btn" id="rom-upload-label">INSERT CARTRIDGE (.gb/.gbc)</label>
+                <input type="file" id="rom-upload" accept=".gb,.gbc" />
+                <div id="rom-name" style="font-size: 12px; color: #555;">No cartridge inserted</div>
+            </div>
+        </div>
+
+        <div class="screen-border">
+            <canvas id="lcd" width="160" height="144"></canvas>
+            <div class="rom-select-overlay" id="rom-select-overlay">
+                <div class="rom-select-title" id="rom-select-title">SELECT ROM</div>
+                <div id="rom-select-list"></div>
+                <div class="rom-select-hint">D-PAD/STICK = MOVE&nbsp;&nbsp;|&nbsp;&nbsp;OK/A = LOAD</div>
+            </div>
+            <div class="rom-select-overlay" id="server-config-overlay">
+                <div class="rom-select-title">ROM SERVER ADDRESS</div>
+                <div id="server-config-value" style="text-align:center;font-family:monospace;font-size:18px;margin:12px 0;"></div>
+                <div class="rom-select-hint">LEFT/RIGHT = DIGIT&nbsp;&nbsp;|&nbsp;&nbsp;UP/DOWN = CHANGE&nbsp;&nbsp;|&nbsp;&nbsp;OK/A = SAVE&nbsp;&nbsp;|&nbsp;&nbsp;B = CANCEL</div>
+            </div>
+            <div class="rom-select-overlay" id="game-menu-overlay">
+                <div class="rom-select-title">GAME MENU</div>
+                <div id="game-menu-list"></div>
+                <div class="rom-select-hint">D-PAD/STICK = MOVE&nbsp;&nbsp;|&nbsp;&nbsp;OK/A = SELECT&nbsp;&nbsp;|&nbsp;&nbsp;BACK = CLOSE</div>
+            </div>
+            <div class="rom-select-overlay" id="confirm-overlay">
+                <div class="rom-select-title" id="confirm-title">CONFIRM</div>
+                <div id="confirm-message" style="font-size:14px;margin-bottom:16px;"></div>
+                <div id="confirm-list"></div>
+                <div class="rom-select-hint">D-PAD/STICK = MOVE&nbsp;&nbsp;|&nbsp;&nbsp;OK/A = SELECT&nbsp;&nbsp;|&nbsp;&nbsp;B = CANCEL</div>
+            </div>
+        </div>
+
+        <div class="side-panel">
+            <div class="controls" id="controls-hint">
+                <div class="hint-line">D-PAD/STICK = MOVE</div>
+                <div class="hint-line">OK / PAD-A = A</div>
+                <div class="hint-line">RED / PLAY / PAD-B = B</div>
+                <div class="hint-line">GREEN / PAD-SEL = SELECT</div>
+                <div class="hint-line">YELLOW / PAD-START = START</div>
+                <div class="hint-line">BACK / BLUE = MENU</div>
+                <div class="hint-note">REMOTE B/SEL/START = TAP ONLY (NO HOLD). USE A GAMEPAD FOR GAMES THAT NEED HELD BUTTONS.</div>
+            </div>
+        </div>
+        </div><!-- /main-row -->
+
+        <!-- CONTROLES TÁCTILES — solo visibles en mobile -->
+        <div class="touch-controls">
+
+            <div class="touch-dpad" id="dpad-root">
+                <div class="dpad-h" id="dpad-h"></div>
+                <div class="dpad-v" id="dpad-v"></div>
+                <div class="dpad-center"></div>
+                <div class="dpad-btn dpad-up"    data-btn="2"></div>
+                <div class="dpad-btn dpad-down"  data-btn="3"></div>
+                <div class="dpad-btn dpad-left"  data-btn="1"></div>
+                <div class="dpad-btn dpad-right" data-btn="0"></div>
+                <span class="dpad-arrow arr-up">▲</span>
+                <span class="dpad-arrow arr-down">▼</span>
+                <span class="dpad-arrow arr-left">◀</span>
+                <span class="dpad-arrow arr-right">▶</span>
+            </div>
+
+            <div class="touch-sys">
+                <div class="sys-row">
+                    <div class="touch-sys-btn" data-btn="6">
+                        <div class="sys-cap"></div>
+                        <span class="sys-label">SELECT</span>
+                    </div>
+                    <div class="touch-sys-btn" data-btn="7">
+                        <div class="sys-cap"></div>
+                        <span class="sys-label">START</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="touch-ab">
+                <button class="touch-action-btn touch-btn-b" data-btn="5">B</button>
+                <button class="touch-action-btn touch-btn-a" data-btn="4">A</button>
+            </div>
+
+        </div>
+    </div>
+
+    <div class="debug-panel">
+        <div class="debug-title">🎮 JOYPAD DEBUG - [UI Layer]</div>
+        <div class="button-grid">
+            <div class="btn-indicator" id="btn-up">↑ UP</div>
+            <div class="btn-indicator" id="btn-down">↓ DOWN</div>
+            <div class="btn-indicator" id="btn-left">← LEFT</div>
+            <div class="btn-indicator" id="btn-right">→ RIGHT</div>
+            <div class="btn-indicator" id="btn-a">Z = A</div>
+            <div class="btn-indicator" id="btn-b">X = B</div>
+            <div class="btn-indicator" id="btn-select">SPC = SEL</div>
+            <div class="btn-indicator" id="btn-start">⏎ START</div>
+        </div>
+        <div class="debug-log" id="debug-log">Waiting for input...</div>
+    </div>
+
+    <script>
+    // ============================================================
+    // 0. LG webOS TV SETUP
+    // ============================================================
+    const isWebOS = typeof webOSSystem !== 'undefined' || typeof PalmSystem !== 'undefined'
+        || /Web0S|webOS/i.test(navigator.userAgent);
+
+    // ============================================================
+    // 0b. FIT EMULATOR TO SCREEN
+    // The GameBoy case is laid out at a fixed pixel size (canvas is
+    // 640x576 plus the surrounding chrome). Scale the whole case as one
+    // unit so it fills the full screen height (clamped to the width on
+    // narrow/portrait displays). Scaling the entire case keeps the
+    // hardcoded-size overlays (ROM picker, game menu, server editor)
+    // perfectly aligned with the canvas.
+    // ============================================================
+    function fitCaseToScreen() {
+        const gbCase = document.querySelector('.gb-case');
+        if (!gbCase) return;
+        // offsetWidth/offsetHeight ignore the current transform, so this
+        // always measures the unscaled layout size.
+        const scale = Math.min(
+            window.innerHeight / gbCase.offsetHeight,
+            window.innerWidth  / gbCase.offsetWidth
+        );
+        gbCase.style.transform = 'scale(' + scale + ')';
+    }
+    window.addEventListener('resize', fitCaseToScreen);
+    window.addEventListener('load', fitCaseToScreen);
+    document.addEventListener('DOMContentLoaded', fitCaseToScreen);
+
+    // ============================================================
+    // 1. GESTIÓN DE CARGA DE ROM
+    // ============================================================
+    const romNameDisplay = document.getElementById('rom-name');
+
+    // Identity of the ROM currently running - used as the save-state key.
+    // currentRomData is kept so a failed state restore can reload the ROM
+    // fresh instead of leaving the emulator half-restored.
+    let currentRomName = null;
+    let currentRomData = null;
+    let gameLoaded = false;
+
+    async function loadRomData(data, fileName) {
+        try {
+            Module.FS.writeFile('/game.gb', data);
+            console.log("[JS] ROM escrita en FS virtual: " + data.length + " bytes");
+            const success = Module.ccall('load_rom_from_js', 'number', ['string'], ['/game.gb']);
+            if (success) {
+                console.log("[JS] ROM cargada correctamente.");
+                romNameDisplay.innerText = "Playing: " + fileName;
+                romNameDisplay.style.color = "#008800";
+                currentRomName = fileName;
+                currentRomData = data;
+                gameLoaded = true;
+                initAudioOnInteraction();
+                // If this ROM has a saved state, offer to continue from it
+                await offerSavedStateRestore(fileName);
+            } else {
+                console.error("[JS] C++ reporta fallo al cargar la ROM.");
+                romNameDisplay.innerText = "Error loading ROM";
+                romNameDisplay.style.color = "#cc0000";
+                gameLoaded = false;
+                currentRomName = null;
+                currentRomData = null;
+            }
+        } catch (err) {
+            console.error("[JS] Error con Module:", err);
+            romNameDisplay.innerText = "WASM Error (See Console)";
+        }
+    }
+
+    // ============================================================
+    // DESKTOP ROM FILE PICKER
+    // On Tizen the button stays hidden - the TV has no pointer and loads
+    // ROMs from USB/Wi-Fi. A ROM picked before WASM finishes loading is
+    // parked in pendingDesktopRom and loaded from onRuntimeInitialized.
+    // ============================================================
+    let pendingDesktopRom = null;
+
+    if (!isWebOS) {
+        document.getElementById('rom-upload-label').classList.add('desktop-visible');
+        document.getElementById('rom-upload').addEventListener('change', e => {
+            const file = e.target.files[0];
+            if (!file) return;
+            romNameDisplay.innerText = 'Loading: ' + file.name;
+            const reader = new FileReader();
+            reader.onload = ev => {
+                const data = new Uint8Array(ev.target.result);
+                if (Module.FS) loadRomData(data, file.name);
+                else pendingDesktopRom = { data, name: file.name };
+            };
+            reader.readAsArrayBuffer(file);
+            e.target.value = ''; // allow re-selecting the same file
+        });
+    }
+
+    // ============================================================
+    // ROMS: packaged in roms/ (listed by roms/roms.json) + Wi-Fi
+    // downloads kept in IndexedDB. The app runs from file://, where
+    // fetch() does not work, so local files are read with XHR.
+    // ============================================================
+    const DEFAULT_ROM_SERVER_URL = 'http://192.168.101.192:8000'; // <- your PC's LAN IP
+    const ROM_SERVER_STORAGE_KEY = 'romServerUrl';
+
+    function getRomServerUrl() {
+        try {
+            const saved = localStorage.getItem(ROM_SERVER_STORAGE_KEY);
+            if (saved) return saved;
+        } catch (e) { /* use default */ }
+        return DEFAULT_ROM_SERVER_URL;
+    }
+
+    function readLocalFile(path) {
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', path);
+            xhr.responseType = 'arraybuffer';
+            xhr.onload = () => (xhr.status === 200 || xhr.status === 0) && xhr.response
+                ? resolve(new Uint8Array(xhr.response)) : reject(new Error('HTTP ' + xhr.status));
+            xhr.onerror = () => reject(new Error('Cannot read ' + path));
+            xhr.send();
+        });
+    }
+
+    function romStore(mode, action) {
+        return new Promise((resolve, reject) => {
+            const open = indexedDB.open('gbemu', 1);
+            open.onupgradeneeded = () => open.result.createObjectStore('roms');
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {
+                const db = open.result;
+                const tx = db.transaction('roms', mode);
+                const req = action(tx.objectStore('roms'));
+                tx.oncomplete = () => { db.close(); resolve(req.result); };
+                tx.onabort = tx.onerror = () => { db.close(); reject(tx.error); };
+            };
+        });
+    }
+
+    async function listRoms() {
+        let bundled = ['examples.gb'], cached = [];
+        try {
+            const raw = await readLocalFile('roms/roms.json');
+            bundled = JSON.parse(new TextDecoder().decode(raw));
+        } catch (e) { console.warn('[ROM] roms.json unavailable:', e); }
+        try {
+            cached = await romStore('readonly', st => st.getAllKeys());
+        } catch (e) { console.warn('[ROM] IndexedDB unavailable:', e); }
+        return cached.map(name => ({ type: 'cached', name: name, storageLabel: 'saved' }))
+            .concat(bundled.map(name => ({ type: 'bundled', name: name, storageLabel: 'app' })));
+    }
+
+    function readRomEntry(entry) {
+        return entry.type === 'cached'
+            ? romStore('readonly', st => st.get(entry.name))
+            : readLocalFile('roms/' + encodeURIComponent(entry.name));
+    }
+
+    async function downloadRomsFromServer() {
+        const serverUrl = getRomServerUrl();
+        romNameDisplay.innerText = 'Contacting ' + serverUrl + '...';
+        romNameDisplay.style.color = '#555';
+        const res = await fetch(serverUrl + '/roms.json');
+        if (!res.ok) throw new Error('Server answered HTTP ' + res.status);
+        const names = await res.json();
+        if (!Array.isArray(names) || names.length === 0) {
+            romNameDisplay.innerText = 'Server has no ROMs';
+            return 0;
+        }
+        let done = 0;
+        for (const name of names) {
+            romNameDisplay.innerText = 'Downloading ' + name + ' (' + (done + 1) + '/' + names.length + ')...';
+            const r = await fetch(serverUrl + '/' + encodeURIComponent(name));
+            if (!r.ok) continue;
+            const data = new Uint8Array(await r.arrayBuffer());
+            await romStore('readwrite', st => st.put(data, name));
+            done++;
+        }
+        romNameDisplay.innerText = 'Downloaded ' + done + ' ROM(s)';
+        return done;
+    }
+
+    async function loadEntry(entry) {
+        romNameDisplay.innerText = 'Loading: ' + entry.name;
+        await loadRomData(await readRomEntry(entry), entry.name);
+    }
+
+    async function autoLoadRom() {
+        try {
+            const roms = await listRoms();
+            if (roms.length === 1) await loadEntry(roms[0]);
+            else if (roms.length > 1) showRomSelector(roms, 'SELECT ROM');
+            else romNameDisplay.innerText = 'No cartridge inserted';
+        } catch (err) {
+            console.warn('[ROM] Load failed:', err);
+            romNameDisplay.innerText = 'No cartridge inserted';
+        }
+    }
+
+    // ============================================================
+    // USB ROM SELECTION UI
+    // Shown over the screen when more than one .gb file was found on USB.
+    // Navigated with the D-pad/left stick (already wired to pressBtn) and
+    // confirmed with OK/A/Start - pressBtn() is intercepted below while
+    // this overlay is open, so it doesn't also move the (not yet loaded)
+    // emulator.
+    // ============================================================
+    let romSelectActive = false;
+    let romSelectEntries = [];
+    let romSelectIndex = 0;
+
+    function renderRomSelector() {
+        const list = document.getElementById('rom-select-list');
+        list.innerHTML = romSelectEntries.map((entry, i) => {
+            const label = entry.type === 'bundled'
+                ? entry.name
+                : `${entry.name}  <span style="opacity:.6;font-size:11px">[${entry.storageLabel}]</span>`;
+            return `<div class="rom-select-item${i === romSelectIndex ? ' selected' : ''}">${label}</div>`;
+        }).join('');
+
+        // Keep the selected item scrolled into view
+        const selectedEl = list.children[romSelectIndex];
+        if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' });
+    }
+
+    function showRomSelector(entries, title) {
+        romSelectEntries = entries;
+        romSelectIndex = 0;
+        romSelectActive = true;
+        document.getElementById('rom-select-title').textContent = title || 'SELECT ROM';
+        document.getElementById('rom-select-overlay').classList.add('visible');
+        renderRomSelector();
+    }
+
+    async function confirmRomSelector() {
+        const entry = romSelectEntries[romSelectIndex];
+        if (!entry) return;
+        romSelectActive = false;
+        document.getElementById('rom-select-overlay').classList.remove('visible');
+        romNameDisplay.innerText = 'Loading: ' + entry.name;
+        try {
+            await loadEntry(entry);
+        } catch (err) {
+            console.error('[ROM] Failed to load selected ROM:', err);
+            romNameDisplay.innerText = 'Error loading ' + entry.name;
+            romNameDisplay.style.color = '#cc0000';
+        }
+    }
+
+    async function openRomChangeMenu() {
+        showRomSelector(await listRoms(), 'CHANGE ROM');
+    }
+
+    // Handles a GB button id (0=RIGHT,1=LEFT,2=UP,3=DOWN,4=A,5=B,6=SEL,7=START)
+    // while the ROM picker is open. Returns true if it consumed the press.
+    function handleRomSelectorInput(id, down) {
+        if (!romSelectActive || !down) return romSelectActive; // swallow keyup too while active
+
+        if (id === 2) { // UP
+            romSelectIndex = (romSelectIndex - 1 + romSelectEntries.length) % romSelectEntries.length;
+            renderRomSelector();
+        } else if (id === 3) { // DOWN
+            romSelectIndex = (romSelectIndex + 1) % romSelectEntries.length;
+            renderRomSelector();
+        } else if (id === 4 || id === 7) { // A or START -> confirm
+            confirmRomSelector();
+        }
+        return true;
+    }
+
+    // ============================================================
+    // CONFIRM DIALOG
+    // Generic promise-based question overlay, navigated with the D-pad
+    // like the other overlays. Resolves with the chosen option's label,
+    // or null when cancelled with B.
+    // ============================================================
+    let confirmActive = false;
+    let confirmOptions = [];
+    let confirmIndex = 0;
+    let confirmResolve = null;
+
+    function renderConfirmDialog() {
+        const list = document.getElementById('confirm-list');
+        list.innerHTML = confirmOptions.map((label, i) =>
+            `<div class="rom-select-item${i === confirmIndex ? ' selected' : ''}">${label}</div>`
+        ).join('');
+    }
+
+    function showConfirmDialog(title, message, options) {
+        return new Promise(resolve => {
+            // Never stack dialogs - treat a still-pending one as cancelled
+            if (confirmResolve) confirmResolve(null);
+            confirmOptions = options;
+            confirmIndex = 0;
+            confirmActive = true;
+            confirmResolve = resolve;
+            document.getElementById('confirm-title').textContent = title;
+            document.getElementById('confirm-message').textContent = message;
+            document.getElementById('confirm-overlay').classList.add('visible');
+            renderConfirmDialog();
+        });
+    }
+
+    function closeConfirmDialog(choice) {
+        confirmActive = false;
+        document.getElementById('confirm-overlay').classList.remove('visible');
+        const resolve = confirmResolve;
+        confirmResolve = null;
+        if (resolve) resolve(choice);
+    }
+
+    // Handles a GB button id while a confirm dialog is open. Returns true
+    // if it consumed the press (same swallow-on-keyup pattern as the others).
+    function handleConfirmDialogInput(id, down) {
+        if (!confirmActive || !down) return confirmActive;
+
+        if (id === 2) { // UP
+            confirmIndex = (confirmIndex - 1 + confirmOptions.length) % confirmOptions.length;
+            renderConfirmDialog();
+        } else if (id === 3) { // DOWN
+            confirmIndex = (confirmIndex + 1) % confirmOptions.length;
+            renderConfirmDialog();
+        } else if (id === 4 || id === 7) { // A or START -> confirm
+            closeConfirmDialog(confirmOptions[confirmIndex]);
+        } else if (id === 5) { // B -> cancel
+            closeConfirmDialog(null);
+        }
+        return true;
+    }
+
+    // ============================================================
+    // SAVE STATES
+    // The C++ core serializes the full machine state (CPU, memory,
+    // PPU, timer, APU, cartridge RAM + mapper) into a byte blob.
+    // Persistence: a file in the app's private storage on Tizen
+    // (wgt-private/states/), localStorage (base64) in browsers.
+    // Keyed by ROM file name; one slot per ROM.
+    // ============================================================
+    const SAVE_STATE_KEY_PREFIX = 'gbSaveState:';
+
+    function bytesToBase64(bytes) {
+        let bin = '';
+        const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+        return btoa(bin);
+    }
+
+    function base64ToBytes(b64) {
+        const bin = atob(b64);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+    }
+
+    function persistSavedState(romName, bytes) {
+        localStorage.setItem(SAVE_STATE_KEY_PREFIX + romName, bytesToBase64(bytes));
+    }
+
+    function readSavedState(romName) {
+        try {
+            const b64 = localStorage.getItem(SAVE_STATE_KEY_PREFIX + romName);
+            return b64 ? base64ToBytes(b64) : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Transient status line under the cartridge slot, reverts to
+    // "Playing: <rom>" a few seconds later.
+    let statusResetTimer = null;
+    function showStatus(text, color) {
+        romNameDisplay.innerText = text;
+        romNameDisplay.style.color = color || '#555';
+        clearTimeout(statusResetTimer);
+        statusResetTimer = setTimeout(() => {
+            if (gameLoaded && currentRomName) {
+                romNameDisplay.innerText = 'Playing: ' + currentRomName;
+                romNameDisplay.style.color = '#008800';
+            }
+        }, 3000);
+    }
+
+    // Snapshot the running game and persist it. Returns true on success.
+    function doSaveState() {
+        if (!gameLoaded || !currentRomName) {
+            showStatus('No game running', '#cc0000');
+            return false;
+        }
+        try {
+            const size = Module._save_state();
+            if (!size) throw new Error('save_state() returned 0');
+            const ptr = Module._get_state_data();
+            const bytes = Module.HEAPU8.slice(ptr, ptr + size);
+            persistSavedState(currentRomName, bytes);
+            console.log('[STATE] Saved', size, 'bytes for', currentRomName);
+            showStatus('State saved', '#008800');
+            return true;
+        } catch (err) {
+            console.error('[STATE] Save failed:', err);
+            showStatus('Save state failed', '#cc0000');
+            return false;
+        }
+    }
+
+    // Push previously saved bytes into the running emulator.
+    function applySavedState(bytes) {
+        try {
+            const ptr = Module._malloc(bytes.length);
+            Module.HEAPU8.set(bytes, ptr);
+            const ok = Module._load_state(ptr, bytes.length);
+            Module._free(ptr);
+            if (!ok) throw new Error('C++ rejected the state');
+            showStatus('State restored', '#008800');
+            return true;
+        } catch (err) {
+            console.error('[STATE] Restore failed:', err);
+            // A partially applied state can leave the machine inconsistent -
+            // reload the ROM from scratch so the game at least boots cleanly.
+            if (currentRomData) {
+                try {
+                    Module.FS.writeFile('/game.gb', currentRomData);
+                    Module.ccall('load_rom_from_js', 'number', ['string'], ['/game.gb']);
+                } catch (e) {
+                    console.error('[STATE] ROM reload after failed restore also failed:', e);
+                }
+            }
+            showStatus('Restore failed - started fresh', '#cc0000');
+            return false;
+        }
+    }
+
+    // "Load State" menu entry: warns that current progress is discarded.
+    async function restoreSavedStateWithConfirm() {
+        if (!gameLoaded || !currentRomName) {
+            showStatus('No game running', '#cc0000');
+            return;
+        }
+        const saved = readSavedState(currentRomName);
+        if (!saved) {
+            showStatus('No saved state for this game', '#cc0000');
+            return;
+        }
+        const choice = await showConfirmDialog('LOAD STATE',
+            'Discard current progress and restore the saved state?',
+            ['Restore saved state', 'Cancel']);
+        if (choice === 'Restore saved state') applySavedState(saved);
+    }
+
+    // Called right after a ROM boots: offer to continue from its saved state.
+    async function offerSavedStateRestore(romName) {
+        const saved = readSavedState(romName);
+        if (!saved) return;
+        const choice = await showConfirmDialog('SAVED STATE FOUND',
+            'Continue from your saved state?',
+            ['Continue saved state', 'Start from beginning']);
+        if (choice === 'Continue saved state') applySavedState(saved);
+    }
+
+    // Before leaving the running game (Change ROM / Exit App): offer to
+    // save first. Returns true if the caller should proceed, false if the
+    // user cancelled (or saving failed - don't silently lose progress).
+    async function confirmSaveBeforeLeaving(actionLabel) {
+        if (!gameLoaded || !currentRomName) return true; // nothing to lose
+        const choice = await showConfirmDialog('SAVE STATE?',
+            'Save your progress before ' + actionLabel + '?',
+            ['Save', 'Discard', 'Cancel']);
+        if (choice === 'Save') return doSaveState();
+        return choice === 'Discard';
+    }
+
+    // ============================================================
+    // GAME MENU (Resume / Save/Load State / Change ROM / Exit App)
+    // Opened with the Blue remote button, or SELECT+START held together
+    // on a gamepad. Lets you back out of a running ROM without having to
+    // restart the whole app.
+    // ============================================================
+    const GAME_MENU_OPTIONS = ['Resume', 'Press START', 'Press SELECT', 'Save State', 'Load State', 'Change ROM', 'Download ROMs (Wi-Fi)', 'Set ROM Server', 'Exit App'];
+    let gameMenuActive = false;
+    let gameMenuIndex  = 0;
+
+    function renderGameMenu() {
+        const list = document.getElementById('game-menu-list');
+        list.innerHTML = GAME_MENU_OPTIONS.map((label, i) =>
+            `<div class="rom-select-item${i === gameMenuIndex ? ' selected' : ''}">${label}</div>`
+        ).join('');
+    }
+
+    function openGameMenu() {
+        if (romSelectActive || serverConfigActive || confirmActive) return; // don't stack over the ROM picker / server editor / a dialog
+        gameMenuActive = true;
+        gameMenuIndex = 0;
+        document.getElementById('game-menu-overlay').classList.add('visible');
+        renderGameMenu();
+    }
+
+    function closeGameMenu() {
+        gameMenuActive = false;
+        document.getElementById('game-menu-overlay').classList.remove('visible');
+    }
+
+    function toggleGameMenu() {
+        if (gameMenuActive) closeGameMenu(); else openGameMenu();
+    }
+
+    function exitApp() {
+        console.log('[APP] Exit requested');
+        try { window.close(); } catch (e) { /* ignored */ }
+    }
+
+    async function confirmGameMenu() {
+        const choice = GAME_MENU_OPTIONS[gameMenuIndex];
+        if (choice === 'Resume') {
+            closeGameMenu();
+        } else if (choice === 'Press START' || choice === 'Press SELECT') {
+            closeGameMenu();
+            remoteClick(choice === 'Press START' ? 7 : 6);
+        } else if (choice === 'Save State') {
+            closeGameMenu();
+            doSaveState();
+        } else if (choice === 'Load State') {
+            closeGameMenu();
+            await restoreSavedStateWithConfirm();
+        } else if (choice === 'Change ROM') {
+            closeGameMenu();
+            if (await confirmSaveBeforeLeaving('changing ROM')) {
+                await openRomChangeMenu();
+            }
+        } else if (choice === 'Download ROMs (Wi-Fi)') {
+            closeGameMenu();
+            try {
+                const count = await downloadRomsFromServer();
+                // The picker loads a new ROM, so this path also discards
+                // the running game - same save-first offer as "Change ROM".
+                if (count > 0 && await confirmSaveBeforeLeaving('changing ROM')) {
+                    await openRomChangeMenu();
+                }
+            } catch (err) {
+                console.error('[CACHE] Download failed:', err);
+                romNameDisplay.innerText = 'Download failed (is the server on?)';
+                romNameDisplay.style.color = '#cc0000';
+            }
+        } else if (choice === 'Set ROM Server') {
+            closeGameMenu();
+            openServerConfig();
+        } else if (choice === 'Exit App') {
+            closeGameMenu();
+            if (await confirmSaveBeforeLeaving('exiting')) {
+                exitApp();
+            }
+        }
+    }
+
+    // ============================================================
+    // ROM SERVER ADDRESS EDITOR
+    // Opened via "Set ROM Server" in the game menu. Edits the server
+    // IP + port digit by digit with the D-pad (LEFT/RIGHT = move,
+    // UP/DOWN = change digit, OK/A = save, B = cancel) and persists
+    // the result in localStorage - no rebuild needed when the PC's
+    // LAN IP changes.
+    // ============================================================
+    let serverConfigActive = false;
+    let serverDigits = [];      // 12 IP digits followed by 5 port digits
+    let serverDigitIndex = 0;
+
+    function urlToDigits(url) {
+        const m = /^https?:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})/.exec(url) || [];
+        const octets = [m[1], m[2], m[3], m[4]].map(v => Math.min(255, parseInt(v || '0', 10) || 0));
+        const port = Math.min(65535, parseInt(m[5] || '8000', 10) || 8000);
+        const digits = [];
+        octets.forEach(o => String(o).padStart(3, '0').split('').forEach(d => digits.push(+d)));
+        String(port).padStart(5, '0').split('').forEach(d => digits.push(+d));
+        return digits;
+    }
+
+    function digitsToUrl(digits) {
+        const octets = [];
+        for (let i = 0; i < 4; i++) {
+            octets.push(Math.min(255, +digits.slice(i * 3, i * 3 + 3).join('')));
+        }
+        const port = Math.min(65535, Math.max(1, +digits.slice(12).join('')));
+        return 'http://' + octets.join('.') + ':' + port;
+    }
+
+    function renderServerConfig() {
+        let html = 'http://';
+        serverDigits.forEach((d, i) => {
+            if (i === 3 || i === 6 || i === 9) html += '.';
+            if (i === 12) html += ':';
+            const style = i === serverDigitIndex
+                ? 'background:#5a5;color:#000;padding:1px 2px;border-radius:2px;'
+                : 'padding:1px 2px;';
+            html += `<span style="${style}">${d}</span>`;
+        });
+        document.getElementById('server-config-value').innerHTML = html;
+    }
+
+    function openServerConfig() {
+        serverDigits = urlToDigits(getRomServerUrl());
+        serverDigitIndex = 0;
+        serverConfigActive = true;
+        document.getElementById('server-config-overlay').classList.add('visible');
+        renderServerConfig();
+    }
+
+    function closeServerConfig(save) {
+        serverConfigActive = false;
+        document.getElementById('server-config-overlay').classList.remove('visible');
+        if (!save) return;
+        const url = digitsToUrl(serverDigits);
+        try {
+            localStorage.setItem(ROM_SERVER_STORAGE_KEY, url);
+        } catch (e) {
+            console.warn('[CONFIG] Could not persist server URL:', e);
+        }
+        console.log('[CONFIG] ROM server set to', url);
+        romNameDisplay.innerText = 'ROM server: ' + url;
+        romNameDisplay.style.color = '#555';
+    }
+
+    // Handles a GB button id while the server address editor is open.
+    // Returns true if it consumed the press (same swallow-on-keyup
+    // pattern as the ROM picker).
+    function handleServerConfigInput(id, down) {
+        if (!serverConfigActive || !down) return serverConfigActive;
+
+        if (id === 1) { // LEFT
+            serverDigitIndex = (serverDigitIndex - 1 + serverDigits.length) % serverDigits.length;
+            renderServerConfig();
+        } else if (id === 0) { // RIGHT
+            serverDigitIndex = (serverDigitIndex + 1) % serverDigits.length;
+            renderServerConfig();
+        } else if (id === 2) { // UP
+            serverDigits[serverDigitIndex] = (serverDigits[serverDigitIndex] + 1) % 10;
+            renderServerConfig();
+        } else if (id === 3) { // DOWN
+            serverDigits[serverDigitIndex] = (serverDigits[serverDigitIndex] + 9) % 10;
+            renderServerConfig();
+        } else if (id === 4 || id === 7) { // A or START -> save
+            closeServerConfig(true);
+        } else if (id === 5) { // B -> cancel
+            closeServerConfig(false);
+        }
+        return true;
+    }
+
+    // Handles a GB button id while the game menu is open. Returns true if
+    // it consumed the press (same swallow-on-keyup pattern as the ROM picker).
+    function handleGameMenuInput(id, down) {
+        if (!gameMenuActive || !down) return gameMenuActive;
+
+        if (id === 2) { // UP
+            gameMenuIndex = (gameMenuIndex - 1 + GAME_MENU_OPTIONS.length) % GAME_MENU_OPTIONS.length;
+            renderGameMenu();
+        } else if (id === 3) { // DOWN
+            gameMenuIndex = (gameMenuIndex + 1) % GAME_MENU_OPTIONS.length;
+            renderGameMenu();
+        } else if (id === 4 || id === 7) { // A or START -> confirm
+            confirmGameMenu();
+        } else if (id === 5) { // B -> cancel/close
+            closeGameMenu();
+        }
+        return true;
+    }
+
+    // ============================================================
+    // 2. AUDIO SYSTEM — ScriptProcessorNode
+    // No visible UI - starts automatically. Deliberately NOT using
+    // AudioWorklet: it requires a secure context (HTTPS), which a Tizen
+    // widget loaded from local package files typically does not have,
+    // silently leaving audio dead. ScriptProcessorNode is deprecated but
+    // works everywhere without that requirement, including old embedded
+    // Chromium/WebKit builds on TVs.
+    // ============================================================
+    let audioContext = null;
+    let isMuted      = false;
+    let audioInitialized = false;
+    const SAMPLE_RATE = 44100;
+    const BUFFER_SIZE = 2048;
+
+    function initAudio() {
+        if (audioInitialized) return;
+        try {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                sampleRate: SAMPLE_RATE
+            });
+
+            const sp = audioContext.createScriptProcessor(BUFFER_SIZE, 0, 1);
+            sp.onaudioprocess = function(e) {
+                const out = e.outputBuffer.getChannelData(0);
+                if (isMuted || !Module._fill_audio_buffer) { out.fill(0); return; }
+                const ratio = SAMPLE_RATE / audioContext.sampleRate;
+                const want = Math.round(out.length * ratio);
+                const n = Module._fill_audio_buffer(want);
+                if (n <= 0) { out.fill(0); return; }
+                const ptr = Module._get_audio_buffer();
+                const src = Module.HEAPF32.subarray(ptr >> 2, (ptr >> 2) + n);
+                for (let i = 0; i < out.length; i++) {
+                    const pos = i * ratio, k = Math.floor(pos);
+                    if (k >= n) { out[i] = 0; continue; }
+                    const next = k + 1 < n ? src[k + 1] : src[k];
+                    out[i] = src[k] + (next - src[k]) * (pos - k);
+                }
+            };
+            sp.connect(audioContext.destination);
+
+            audioInitialized = true;
+            console.log('[AUDIO] Initialized (ScriptProcessor), state:', audioContext.state);
+        } catch (err) {
+            console.error('[AUDIO] Init failed:', err);
+        }
+    }
+
+    function initAudioOnInteraction() {
+        if (!audioInitialized) initAudio();
+        if (audioContext && audioContext.state === 'suspended') {
+            audioContext.resume().then(() => console.log('[AUDIO] Resumed, state:', audioContext.state));
+        }
+    }
+
+    // Try immediately on load - on many Tizen TV apps autoplay restrictions
+    // aren't enforced the way they are on the open web, so this alone may
+    // already be enough.
+    initAudio();
+
+    // Belt-and-suspenders: also (re-)try/resume on the first real
+    // interaction, and every time pressBtn() fires (see below), in case
+    // this device DOES enforce a user-gesture requirement.
+    document.addEventListener('click',   initAudioOnInteraction, { once: true });
+    document.addEventListener('keydown', initAudioOnInteraction, { once: true });
+
+    // ============================================================
+    // 3. DEBUG UI (sin cambios)
+    // ============================================================
+    const BUTTON_NAMES    = ['RIGHT','LEFT','UP','DOWN','A','B','SELECT','START'];
+    const BUTTON_ELEMENTS = { 0:'btn-right', 1:'btn-left', 2:'btn-up', 3:'btn-down', 4:'btn-a', 5:'btn-b', 6:'btn-select', 7:'btn-start' };
+    const buttonState     = { 0:false, 1:false, 2:false, 3:false, 4:false, 5:false, 6:false, 7:false };
+
+    function updateDebugUI() {
+        for (let id = 0; id < 8; id++) {
+            const el = document.getElementById(BUTTON_ELEMENTS[id]);
+            if (el) el.classList.toggle('active', buttonState[id]);
+        }
+        const pressed = Object.keys(buttonState).filter(k => buttonState[k]).map(k => BUTTON_NAMES[k]);
+        document.getElementById('debug-log').textContent = pressed.length > 0 ? `Pressed: ${pressed.join('|')}` : 'Idle';
+    }
+
+    // ============================================================
+    // 4. FUNCIÓN CENTRAL DE BOTÓN (teclado + táctil comparten esto)
+    // ============================================================
+    function pressBtn(id, down) {
+        id = parseInt(id);
+
+        // While a confirm dialog, the ROM picker, game menu or server address
+        // editor is open, D-pad/A/START navigate those instead of the emulator.
+        if (handleConfirmDialogInput(id, down)) return;
+        if (handleServerConfigInput(id, down)) return;
+        if (handleRomSelectorInput(id, down)) return;
+        if (handleGameMenuInput(id, down)) return;
+
+        if (buttonState[id] === down) return;
+        buttonState[id] = down;
+
+        if (Module._set_button) Module._set_button(id, down ? 1 : 0);
+
+        updateDebugUI();
+
+        // Feedback visual en el botón táctil
+        const touchEl = document.querySelector(`.touch-controls [data-btn="${id}"]`);
+        if (touchEl) touchEl.classList.toggle('pressed', down);
+
+        initAudioOnInteraction();
+    }
+
+    // ============================================================
+    // 5. INPUT DE TECLADO (+ mando a distancia Tizen)
+    // ============================================================
+    // Enter is the A button on every platform: on the TV it's the OK key
+    // (the most comfortable key on the remote, and A is pressed constantly),
+    // and keeping desktop identical avoids per-platform surprises. START
+    // lives on Right Shift for desktop (SELECT on Left Shift).
+    const KEY_MAP = {
+        'ArrowRight':0, 'ArrowLeft':1, 'ArrowUp':2, 'ArrowDown':3,
+        'KeyZ':4, 'KeyX':5, 'ShiftLeft':6, 'ShiftRight':7, 'Enter':4
+    };
+
+    // LG remote. Which hard keys exist depends on the model, so SELECT and
+    // START are also offered in the game menu.
+    const TV_KEYCODE_MAP = {
+        403: 5,  415: 5,  19: 5,   // Red / Play / Pause -> B
+        404: 6,  33: 6,            // Green / CH+        -> SELECT
+        405: 7,  34: 7,            // Yellow / CH-       -> START
+    };
+
+    // 461 = Back on LG remotes, 406 = Blue, 8 = Backspace (desktop testing).
+    const MENU_TOGGLE_KEYCODES = new Set([461, 406, 8]);
+
+    // The remote's media/channel keys don't behave like held keyboard keys:
+    // a physical press arrives as an instantaneous keydown+keyup pair (or
+    // the keyup is unreliable). Games poll the joypad register once per
+    // frame, so a ~0ms press falls between polls and is silently dropped -
+    // that's why these keys felt laggy in-game while the JS menus (which
+    // react to the keydown event itself) were instant. Fix: ignore keyup
+    // for these keys and synthesize the press instead - press on keydown,
+    // auto-release PULSE ms later so every click spans several frames. A
+    // repeated click mid-pulse releases for GAP ms first, so the game sees
+    // a fresh edge even when mashing faster than the pulse length.
+    const REMOTE_PULSE_MS  = 120; // ~7 frames held down
+    const REMOTE_GAP_MS    = 40;  // ~2 frames released between rapid clicks
+    const REMOTE_DEDUP_MS  = 30;  // two codes for one click (e.g. 415+10252)
+    const remotePulse = {};       // btn id -> {phase: 'down'|'gap', timer, t}
+
+    // Release that bypasses pressBtn's overlay routing: if an overlay
+    // opened mid-pulse it would swallow the delayed release and leave the
+    // button stuck down in the joypad register. Releasing directly is
+    // always safe - overlays ignore releases anyway.
+    function releaseBtnDirect(id) {
+        if (!buttonState[id]) return;
+        buttonState[id] = false;
+        if (Module._set_button) Module._set_button(id, 0);
+        updateDebugUI();
+    }
+
+    function remoteClick(id) {
+        const p = remotePulse[id];
+        if (p && p.phase === 'down' && performance.now() - p.t < REMOTE_DEDUP_MS) {
+            return; // duplicate keycode for the same physical click
+        }
+        if (p) clearTimeout(p.timer);
+        if (p && p.phase === 'down') {
+            releaseBtnDirect(id);
+            remotePulse[id] = { phase: 'gap', timer: setTimeout(() => {
+                delete remotePulse[id];
+                remoteClick(id);
+            }, REMOTE_GAP_MS) };
+            return;
+        }
+        pressBtn(id, true);
+        remotePulse[id] = { phase: 'down', t: performance.now(), timer: setTimeout(() => {
+            delete remotePulse[id];
+            releaseBtnDirect(id);
+        }, REMOTE_PULSE_MS) };
+    }
+
+    // Magic Remote pointer: clicking a menu row selects and confirms it.
+    document.addEventListener('click', e => {
+        const item = e.target.closest && e.target.closest('.rom-select-item');
+        if (!item) return;
+        const index = Array.prototype.indexOf.call(item.parentNode.children, item);
+        const list = item.parentNode.id;
+        if (list === 'confirm-list') confirmIndex = index;
+        else if (list === 'rom-select-list') romSelectIndex = index;
+        else if (list === 'game-menu-list') gameMenuIndex = index;
+        pressBtn(4, true);
+    });
+
+    function setupKeyboard() {
+        const handler = (e, isDown) => {
+            if (isDown && MENU_TOGGLE_KEYCODES.has(e.keyCode)) {
+                e.preventDefault();
+                toggleGameMenu();
+                return;
+            }
+
+            const btn = KEY_MAP[e.code];
+            if (btn !== undefined) { e.preventDefault(); pressBtn(btn, isDown); return; }
+
+            const tvBtn = TV_KEYCODE_MAP[e.keyCode];
+            if (tvBtn !== undefined) { e.preventDefault(); if (isDown) remoteClick(tvBtn); }
+        };
+        document.addEventListener('keydown', e => handler(e, true));
+        document.addEventListener('keyup',   e => handler(e, false));
+    }
+
+    // ============================================================
+    // 6. INPUT TÁCTIL (NUEVO)
+    // ============================================================
+    function setupTouchInput() {
+
+        // A, B, SELECT, START — touch simple
+        document.querySelectorAll('.touch-controls [data-btn]').forEach(el => {
+            if (el.classList.contains('dpad-btn')) return; // d-pad se maneja aparte
+
+            el.addEventListener('touchstart', e => { e.preventDefault(); pressBtn(el.dataset.btn, true);  }, { passive: false });
+            el.addEventListener('touchend',   e => { e.preventDefault(); pressBtn(el.dataset.btn, false); }, { passive: false });
+            el.addEventListener('touchcancel',e => { e.preventDefault(); pressBtn(el.dataset.btn, false); }, { passive: false });
+        });
+
+        // D-PAD — touch con soporte diagonal
+        const dpad = document.getElementById('dpad-root');
+        let activeDpadBtns = new Set();
+
+        function getDirsFromTouch(touch, rect) {
+            const cx = rect.left + rect.width  / 2;
+            const cy = rect.top  + rect.height / 2;
+            const dx = touch.clientX - cx;
+            const dy = touch.clientY - cy;
+            const threshold = rect.width * 0.15;
+            const dirs = new Set();
+            if (Math.abs(dx) > threshold || Math.abs(dy) > threshold) {
+                if (Math.abs(dx) >= Math.abs(dy) * 0.5) dirs.add(dx > 0 ? 0 : 1); // RIGHT/LEFT
+                if (Math.abs(dy) >= Math.abs(dx) * 0.5) dirs.add(dy > 0 ? 3 : 2); // DOWN/UP
+            }
+            return dirs;
+        }
+
+        function updateDpad(e) {
+            const rect = dpad.getBoundingClientRect();
+            const newActive = new Set();
+            for (const t of e.touches) {
+                if (t.clientX < rect.left || t.clientX > rect.right ||
+                    t.clientY < rect.top  || t.clientY > rect.bottom) continue;
+                getDirsFromTouch(t, rect).forEach(d => newActive.add(d));
+            }
+            activeDpadBtns.forEach(d => { if (!newActive.has(d)) pressBtn(d, false); });
+            newActive.forEach(d => pressBtn(d, true));
+            activeDpadBtns = newActive;
+        }
+
+        dpad.addEventListener('touchstart',  e => { e.preventDefault(); updateDpad(e); }, { passive: false });
+        dpad.addEventListener('touchmove',   e => { e.preventDefault(); updateDpad(e); }, { passive: false });
+        dpad.addEventListener('touchend',    e => { e.preventDefault(); updateDpad(e); }, { passive: false });
+        dpad.addEventListener('touchcancel', e => { e.preventDefault(); updateDpad(e); }, { passive: false });
+    }
+
+    // ============================================================
+    // 6b. GAMEPAD / CONTROLLER SUPPORT
+    // Standard W3C gamepad mapping, same approach as doom-tizen's input.js:
+    // polled via rAF since the Gamepad API has no button-state events, only
+    // a live snapshot you have to diff yourself. Unlike Doom (which had to
+    // fake KeyboardEvents for SDL2), we can call pressBtn() directly.
+    // ============================================================
+    const GAMEPAD_BUTTON_MAP = {
+        0:  4, // A          -> GB A
+        1:  5, // B          -> GB B
+        8:  6, // Select/Back-> GB SELECT
+        9:  7, // Start      -> GB START
+        12: 2, // D-Pad up   -> GB UP
+        13: 3, // D-Pad down -> GB DOWN
+        14: 1, // D-Pad left -> GB LEFT
+        15: 0  // D-Pad right-> GB RIGHT
+    };
+
+    const STICK_DEADZONE = 0.35;
+    let gamepadPrevState  = {}; // gamepad index -> { [btnId]: boolean }
+    let gamepadPollHandle = null;
+    let gamepadMenuComboPrev = {}; // gamepad index -> bool, for edge-triggering
+
+    function pollGamepads() {
+        const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+
+        for (let i = 0; i < pads.length; i++) {
+            const pad = pads[i];
+            if (!pad) continue;
+
+            const prev    = gamepadPrevState[i] || {};
+            const current = {};
+
+            for (const btnIndex in GAMEPAD_BUTTON_MAP) {
+                const gbId = GAMEPAD_BUTTON_MAP[btnIndex];
+                const btn  = pad.buttons[btnIndex];
+                current[gbId] = current[gbId] || (!!btn && (btn.pressed || btn.value > 0.5));
+            }
+
+            // Left stick as an analog fallback for movement, in case the
+            // D-pad reports as axes instead of buttons on some controllers.
+            const axisX = pad.axes[0] || 0;
+            const axisY = pad.axes[1] || 0;
+            if (axisY < -STICK_DEADZONE) current[2] = true; // UP
+            if (axisY >  STICK_DEADZONE) current[3] = true; // DOWN
+            if (axisX < -STICK_DEADZONE) current[1] = true; // LEFT
+            if (axisX >  STICK_DEADZONE) current[0] = true; // RIGHT
+
+            // SELECT+START held together -> toggle the game menu. Checked
+            // before the normal diff loop below so it doesn't also fire as
+            // individual SELECT/START button presses into the emulator.
+            const menuCombo = !!(current[6] && current[7]);
+            if (menuCombo && !gamepadMenuComboPrev[i]) {
+                toggleGameMenu();
+                current[6] = false;
+                current[7] = false;
+            }
+            gamepadMenuComboPrev[i] = menuCombo;
+
+            // Diff against the previous frame, only fire on transitions
+            for (let gbId = 0; gbId < 8; gbId++) {
+                const wasDown = !!prev[gbId];
+                const isDown  = !!current[gbId];
+                if (isDown !== wasDown) pressBtn(gbId, isDown);
+            }
+
+            gamepadPrevState[i] = current;
+        }
+
+        gamepadPollHandle = requestAnimationFrame(pollGamepads);
+    }
+
+    function initGamepad() {
+        console.log('[GAMEPAD] Setting up Gamepad API...');
+
+        if (!navigator.getGamepads) {
+            console.warn('[GAMEPAD] Gamepad API not available');
+            return;
+        }
+
+        window.addEventListener('gamepadconnected', e => {
+            console.log('[GAMEPAD] ✓ Connected:', e.gamepad.id, 'index', e.gamepad.index);
+            if (!gamepadPollHandle) gamepadPollHandle = requestAnimationFrame(pollGamepads);
+        });
+
+        window.addEventListener('gamepaddisconnected', e => {
+            console.log('[GAMEPAD] Disconnected:', e.gamepad.id);
+            delete gamepadPrevState[e.gamepad.index];
+        });
+
+        // Some browsers/TVs don't fire gamepadconnected reliably - start
+        // polling immediately as a fallback so an already-connected pad
+        // still works. pressBtn() no-ops safely before WASM is ready.
+        gamepadPollHandle = requestAnimationFrame(pollGamepads);
+    }
+
+    // Doesn't need to wait for WASM - pressBtn() already guards on
+    // Module._set_button being available.
+    initGamepad();
+
+    // ============================================================
+    // 7. WASM MODULE & MAIN LOOP (sin cambios, solo +setupTouchInput)
+    // ============================================================
+    var Module = {
+        canvas: document.getElementById('lcd'),
+        onRuntimeInitialized: function() {
+            console.log("[WASM] Inicializado. Esperando ROM...");
+            setupKeyboard();
+            setupTouchInput();
+            if (pendingDesktopRom) {
+                // The user already picked a file - don't auto-load over it
+                loadRomData(pendingDesktopRom.data, pendingDesktopRom.name);
+                pendingDesktopRom = null;
+            } else {
+                autoLoadRom(); // USB zuerst, sonst Cartucho de ejemplo empaquetado
+            }
+        }
+    };
+
+    function drawCanvas() {
+        if (!Module._get_video_buffer) return;
+        const bufferPointer = Module._get_video_buffer();
+        if (bufferPointer === 0) return;
+        const data = new Uint8ClampedArray(Module.HEAPU8.buffer, bufferPointer, 160 * 144 * 4);
+        const imgData = new ImageData(data, 160, 144);
+        const ctx = document.getElementById('lcd').getContext('2d');
+        ctx.putImageData(imgData, 0, 0);
+    }
+    </script>
+
+    <script>
+    if (typeof globalThis === 'undefined') { window.globalThis = window; }
+    readLocalFile('gb-emu.wasm').then(bytes => {
+        Module.wasmBinary = bytes;
+        const script = document.createElement('script');
+        script.src = 'gb-emu.js';
+        document.body.appendChild(script);
+    }).catch(err => {
+        console.error(err);
+        romNameDisplay.innerText = 'Could not load emulator core';
+    });
+    </script>
+
+</body>
+</html>
